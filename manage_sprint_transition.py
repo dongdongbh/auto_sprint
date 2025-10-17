@@ -19,7 +19,7 @@ import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, List, Optional
 
 import requests
 
@@ -258,6 +258,59 @@ def create_sprint(board_id: int, name: str, reference_sprint: Optional[Dict]) ->
     return fetch_sprint(int(sprint_id))
 
 
+def _collect_sprint_issues(sprint_id: int) -> Iterable[Dict]:
+    start_at = 0
+    page_size = 50
+    while True:
+        params = {"startAt": start_at, "maxResults": page_size, "fields": "status"}
+        resp = session.get(f"{BASE_URL}/rest/agile/1.0/sprint/{sprint_id}/issue", params=params, timeout=30)
+        resp.raise_for_status()
+        payload = resp.json()
+        issues = payload.get("issues", [])
+        if not issues:
+            break
+        for issue in issues:
+            yield issue
+        start_at += len(issues)
+        total = payload.get("total")
+        if total is not None and start_at >= int(total):
+            break
+
+
+def collect_incomplete_issue_keys(sprint_id: int) -> List[str]:
+    incomplete = []
+    for issue in _collect_sprint_issues(sprint_id):
+        key = issue.get("key")
+        status = issue.get("fields", {}).get("status") or {}
+        category_key = str(status.get("statusCategory", {}).get("key", "")).lower()
+        if key and category_key != "done":
+            incomplete.append(key)
+    return incomplete
+
+
+def _chunked(sequence: Iterable[str], size: int) -> Iterable[List[str]]:
+    bucket: List[str] = []
+    for item in sequence:
+        bucket.append(item)
+        if len(bucket) == size:
+            yield bucket
+            bucket = []
+    if bucket:
+        yield bucket
+
+
+def move_issues_to_sprint(issue_keys: Iterable[str], sprint_id: int) -> None:
+    pending = [key for key in issue_keys if key]
+    if not pending:
+        print("ℹ️ No incomplete issues to move into the next sprint.")
+        return
+    for chunk in _chunked(pending, 50):
+        payload = {"issues": chunk}
+        resp = session.post(f"{BASE_URL}/rest/agile/1.0/sprint/{sprint_id}/issue", json=payload, timeout=30)
+        resp.raise_for_status()
+        print(f"✅ Moved {len(chunk)} issue(s) to sprint {sprint_id}.")
+
+
 def main() -> None:
     board_id = get_board_id()
     print(f"📋 Using board ID {board_id} for project {PROJECT_KEY}.")
@@ -271,6 +324,11 @@ def main() -> None:
         die("No active sprint detected; start one manually before running this script.")
 
     active_details = fetch_sprint(int(active_stub["id"]))
+    incomplete_issue_keys = collect_incomplete_issue_keys(int(active_details["id"]))
+    if incomplete_issue_keys:
+        print(f"📝 Found {len(incomplete_issue_keys)} incomplete issue(s) in sprint '{active_details.get('name')}'.")
+    else:
+        print("📝 All issues in the active sprint are marked done.")
 
     next_number = infer_next_sprint_number(active_details, sprints)
     next_name = f"Sprint {next_number}" if next_number is not None else ""
@@ -290,6 +348,9 @@ def main() -> None:
         active_details = close_sprint(active_details, board_id)
     else:
         print("ℹ️ Active sprint already closed; skipping.")
+
+    if incomplete_issue_keys:
+        move_issues_to_sprint(incomplete_issue_keys, int(next_details["id"]))
 
     if str(next_details.get("state", "")).lower() != "active":
         next_details = start_sprint(next_details, board_id)
